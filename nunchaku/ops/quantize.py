@@ -77,5 +77,19 @@ def svdq_quantize_w4a4_act_fuse_lora_cuda(
     if lora_act_out is None:
         lora_act_out = torch.empty(batch_size_pad, rank, dtype=torch.float32, device=input.device)
 
+    if fp4 and input.device.type == "cuda" and torch.cuda.get_device_capability(input.device) < (12, 0):
+        from .triton import quantize_w4a4_act_fuse_lora_triton
+        return quantize_w4a4_act_fuse_lora_triton(
+            input,
+            output,
+            oscales,
+            lora_down,
+            lora_act_out,
+            smooth,
+            fuse_glu,
+            fp4,
+            pad_size,
+        )
+
     ops.quantize_w4a4_act_fuse_lora(input, output, oscales, lora_down, lora_act_out, smooth, fuse_glu, fp4)
     return output, oscales, lora_act_out

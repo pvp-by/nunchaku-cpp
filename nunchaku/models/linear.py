@@ -252,6 +252,15 @@ class SVDQW4A4Linear(nn.Module):
                 quantized_x.shape[0], self.out_features, dtype=self.proj_up.dtype, device=quantized_x.device
             )
 
+        # On pre-sm_120 GPUs (e.g. Thor sm_110) we dispatch to the Triton FP4
+        # backend in ``svdq_gemm_w4a4_cuda``. That backend consumes the packed
+        # FP4 ``qweight`` (and FP8 ``wscales``) **directly** via
+        # ``tl.dot_scaled(..., "e2m1", ...)`` after a one-shot byte-level
+        # repack handled inside :func:`unpack_w4a4_weights_packed` /
+        # :func:`unpack_w4a4_scales_fp8`. We deliberately do **not** materialize
+        # an FP32 copy of the weight matrix here - that previously cost ~8x the
+        # FP4 weight size (>20 GB for a 6 B-param Z-Image-Turbo run) and was
+        # the dominant source of VRAM/UMA bloat on Thor.
         svdq_gemm_w4a4_cuda(
             act=quantized_x,
             wgt=self.qweight,

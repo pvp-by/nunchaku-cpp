@@ -31,6 +31,32 @@ from .utils import NunchakuModelLoaderMixin, patch_scale_key
 logger = diffusers_logging.get_logger(__name__)
 
 
+def compute_text_seq_len_from_mask(
+    encoder_hidden_states: torch.Tensor, encoder_hidden_states_mask: Optional[torch.Tensor]
+) -> Tuple[int, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """
+    Compute text sequence length without assuming contiguous masks. Returns length for RoPE and a normalized bool mask.
+    """
+    batch_size, text_seq_len = encoder_hidden_states.shape[:2]
+    if encoder_hidden_states_mask is None:
+        return text_seq_len, None, None
+
+    if encoder_hidden_states_mask.shape[:2] != (batch_size, text_seq_len):
+        raise ValueError(
+            f"`encoder_hidden_states_mask` shape {encoder_hidden_states_mask.shape} must match "
+            f"(batch_size, text_seq_len)=({batch_size}, {text_seq_len})."
+        )
+
+    if encoder_hidden_states_mask.dtype != torch.bool:
+        encoder_hidden_states_mask = encoder_hidden_states_mask.to(torch.bool)
+
+    position_ids = torch.arange(text_seq_len, device=encoder_hidden_states.device, dtype=torch.long)
+    active_positions = torch.where(encoder_hidden_states_mask, position_ids, position_ids.new_zeros(()))
+    has_active = encoder_hidden_states_mask.any(dim=1)
+    per_sample_len = torch.where(has_active, active_positions.max(dim=1).values + 1, torch.as_tensor(text_seq_len))
+    return text_seq_len, per_sample_len, encoder_hidden_states_mask
+
+
 class NunchakuQwenAttention(NunchakuBaseAttention):
     """
     Nunchaku-optimized quantized attention module for QwenImage.
@@ -394,9 +420,20 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
         rank = quantization_config.get("rank", 32)
         transformer = transformer.to(torch_dtype)
 
-        precision = get_precision()
-        if precision == "fp4":
-            precision = "nvfp4"
+        if "weight" in quantization_config and "dtype" in quantization_config["weight"]:
+            weight_dtype = quantization_config["weight"]["dtype"]
+            if weight_dtype == "int4":
+                precision = "int4"
+            elif "fp4" in weight_dtype:
+                precision = "nvfp4"
+            else:
+                precision = get_precision()
+                if precision == "fp4":
+                    precision = "nvfp4"
+        else:
+            precision = get_precision()
+            if precision == "fp4":
+                precision = "nvfp4"
         transformer._patch_model(precision=precision, rank=rank)
 
         transformer = transformer.to_empty(device=device)
@@ -505,6 +542,11 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
         encoder_hidden_states = self.txt_norm(encoder_hidden_states)
         encoder_hidden_states = self.txt_in(encoder_hidden_states)
 
+        # Use the encoder_hidden_states sequence length for RoPE computation and normalize mask
+        text_seq_len, _, encoder_hidden_states_mask = compute_text_seq_len_from_mask(
+            encoder_hidden_states, encoder_hidden_states_mask
+        )
+
         if guidance is not None:
             guidance = guidance.to(hidden_states.dtype) * 1000
 
@@ -514,7 +556,17 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
             else self.time_text_embed(timestep, guidance, hidden_states)
         )
 
-        image_rotary_emb = self.pos_embed(img_shapes, txt_seq_lens, device=hidden_states.device)
+        import inspect
+
+        pos_embed_sig = inspect.signature(self.pos_embed.forward).parameters
+        if "max_txt_seq_len" in pos_embed_sig:
+            image_rotary_emb = self.pos_embed(
+                img_shapes, max_txt_seq_len=text_seq_len, device=hidden_states.device
+            )
+        else:
+            image_rotary_emb = self.pos_embed(
+                img_shapes, txt_seq_lens=[text_seq_len], device=hidden_states.device
+            )
 
         compute_stream = torch.cuda.current_stream()
         if self.offload:
@@ -555,8 +607,7 @@ class NunchakuQwenImageTransformer2DModel(QwenImageTransformer2DModel, NunchakuM
         hidden_states = self.norm_out(hidden_states, temb)
         output = self.proj_out(hidden_states)
 
-        if self.offload:
-            torch.cuda.empty_cache()
+        torch.cuda.empty_cache()
 
         if not return_dict:
             return (output,)

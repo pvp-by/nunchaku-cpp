@@ -73,6 +73,8 @@ class NunchakuZImageFusedModule(nn.Module):
             setattr(self, name.replace(".", ""), param)
         self.qkv_precision = qkv.precision
         self.qkv_out_features = qkv.out_features
+        self.qkv_wtscale = getattr(qkv, "wtscale", 1.0)
+        self.qkv_act_unsigned = getattr(qkv, "act_unsigned", False)
         for name, param in norm_q.named_parameters(prefix="norm_q_"):
             setattr(self, name.replace(".", ""), param)
         for name, param in norm_k.named_parameters(prefix="norm_k_"):
@@ -102,6 +104,13 @@ class NunchakuZImageFusedModule(nn.Module):
             fp4=self.qkv_precision == "nvfp4",
             pad_size=256,
         )
+        
+        # See ``packages/nunchaku/nunchaku/models/linear.py`` for the rationale:
+        # the Triton FP4 path in ``svdq_gemm_w4a4_cuda`` consumes the packed
+        # ``qkv_qweight`` / ``qkv_wscales`` directly via ``tl.dot_scaled`` after
+        # an in-place byte-level repack. We deliberately do not materialize a
+        # ~315 MiB FP32 ``qweight_logical`` per attention block here. With 34
+        # attention blocks in Z-Image-Turbo that alone reclaims ~10 GB of UMA.
         output = torch.empty(batch_size * seq_len, self.qkv_out_features, dtype=x.dtype, device=x.device)
         svdq_gemm_w4a4_cuda(
             act=quantized_x,
@@ -113,11 +122,12 @@ class NunchakuZImageFusedModule(nn.Module):
             lora_up=self.qkv_proj_up,
             bias=getattr(self, "qkv_bias", None),
             fp4=self.qkv_precision == "nvfp4",
-            alpha=1.0 if self.qkv_precision == "nvfp4" else None,
+            alpha=self.qkv_wtscale if self.qkv_precision == "nvfp4" else None,
             wcscales=self.qkv_wcscales if self.qkv_precision == "nvfp4" else None,
             norm_q=self.norm_q_weight,
             norm_k=self.norm_k_weight,
             rotary_emb=freqs_cis,
+            act_unsigned=self.qkv_act_unsigned,
         )
 
         output = output.view(batch_size, seq_len, -1)
@@ -332,15 +342,7 @@ class NunchakuZImageTransformer2DModel(ZImageTransformer2DModel, NunchakuModelLo
             h.remove()
         self.rope_hook_handles.clear()
 
-    def forward(
-        self,
-        x: List[torch.Tensor],
-        t,
-        cap_feats: List[torch.Tensor],
-        patch_size=2,
-        f_patch_size=1,
-        return_dict: bool = True,
-    ):
+    def forward(self, *args, **kwargs):
         """
         Adapted from diffusers.models.transformers.transformer_z_image.ZImageTransformer2DModel#forward
 
@@ -349,7 +351,7 @@ class NunchakuZImageTransformer2DModel(ZImageTransformer2DModel, NunchakuModelLo
         rope_hook = NunchakuZImageRopeHook()
         self.register_rope_hook(rope_hook)
         try:
-            return super().forward(x, t, cap_feats, patch_size, f_patch_size, return_dict)
+            return super().forward(*args, **kwargs)
         finally:
             self.unregister_rope_hook()
             del rope_hook
@@ -379,13 +381,13 @@ class NunchakuZImageTransformer2DModel(ZImageTransformer2DModel, NunchakuModelLo
         AssertionError
             If the file is not a safetensors file.
         """
-        device = kwargs.get("device", "cpu")
-        offload = kwargs.get("offload", False)
+        device = kwargs.pop("device", "cpu")
+        offload = kwargs.pop("offload", False)
 
         if offload:
             raise NotImplementedError("Offload is not supported for ZImageTransformer2DModel")
 
-        torch_dtype = kwargs.get("torch_dtype", torch.bfloat16)
+        torch_dtype = kwargs.pop("torch_dtype", torch.bfloat16)
 
         if isinstance(pretrained_model_name_or_path, str):
             pretrained_model_name_or_path = Path(pretrained_model_name_or_path)
@@ -400,9 +402,20 @@ class NunchakuZImageTransformer2DModel(ZImageTransformer2DModel, NunchakuModelLo
         skip_refiners = quantization_config.get("skip_refiners", False)
         transformer = transformer.to(torch_dtype)
 
-        precision = get_precision()
-        if precision == "fp4":
-            precision = "nvfp4"
+        if "weight" in quantization_config and "dtype" in quantization_config["weight"]:
+            weight_dtype = quantization_config["weight"]["dtype"]
+            if weight_dtype == "int4":
+                precision = "int4"
+            elif "fp4" in weight_dtype:
+                precision = "nvfp4"
+            else:
+                precision = get_precision()
+                if precision == "fp4":
+                    precision = "nvfp4"
+        else:
+            precision = get_precision()
+            if precision == "fp4":
+                precision = "nvfp4"
 
         print(f"quantization_config: {quantization_config}, rank={rank}, skip_refiners={skip_refiners}")
 
