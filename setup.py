@@ -96,7 +96,7 @@ if __name__ == "__main__":
     if "dev" in version:
         version = version + date.today().strftime("%Y%m%d")
     # Version format: 1.2.0+cu12.4torch2.4
-    version = f"{version}+cu{cuda_version}torch{torch_major_minor_version}"
+    version = f"{version}+cu{cuda_version}torch{torch_major_minor_version}.catpp"
 
     ROOT_DIR = os.path.dirname(__file__)
 
