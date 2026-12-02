@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-wheel:
@@ -152,15 +152,27 @@ jobs:
         run: |
           python -m build --wheel --no-isolation
 
-      - name: Show built wheels
+      - name: Get wheel name
+        id: wheel
         shell: pwsh
         run: |
-          Get-ChildItem dist\*.whl
+          $wheel = Get-ChildItem dist\*.whl | Select-Object -First 1
+          "name=$($wheel.BaseName)" >> $env:GITHUB_OUTPUT
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nunchaku-win-py313-torch214-cu130
+          name: ${{ steps.wheel.outputs.name }}
           path: dist/*.whl
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish wheel to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_id }}-${{ github.run_attempt }}
+          name: Nunchaku CATPP - Build ${{ github.run_id }}-${{ github.run_attempt }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*.whl
+          prerelease: true
+          fail_on_unmatched_files: true
